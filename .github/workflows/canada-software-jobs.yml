@@ -1,5 +1,8 @@
 name: Canada Software Jobs Monitor
 
+# Job monitoring is paused: the schedule and push triggers were removed on 2026-12-18
+# (the repository now monitors the Anthropic and OpenAI engineering blogs instead, see
+# content-updates.yml). It can still be started by hand from the Actions tab.
 on:
   workflow_dispatch:
     inputs:
@@ -7,15 +10,6 @@ on:
         description: "Send current matching jobs on first run"
         required: false
         default: "false"
-  schedule:
-    - cron: "2-59/5 * * * *"
-  push:
-    branches:
-      - main
-      - master
-    paths:
-      - ".github/workflows/canada-software-jobs.yml"
-      - "job-monitor/**"
 
 permissions:
   contents: read

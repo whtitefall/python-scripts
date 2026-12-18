@@ -7,10 +7,20 @@
   "smtp_host": "smtp.gmail.com",
   "smtp_port": 465,
   "sources": {
+    "anthropic": [
+      {
+        "name": "Anthropic Engineering",
+        "url": "https://www.anthropic.com/engineering"
+      }
+    ],
     "rss": [
       {
         "name": "ByteByteGo Blog",
         "url": "https://blog.bytebytego.com/feed"
+      },
+      {
+        "name": "OpenAI Engineering",
+        "url": "https://openai.com/news/engineering/rss.xml"
       }
     ],
     "youtube": [
@@ -21,4 +31,3 @@
     ]
   }
 }
-
