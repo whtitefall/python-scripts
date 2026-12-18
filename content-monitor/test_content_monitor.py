@@ -67,5 +67,43 @@ class ContentMonitorTests(unittest.TestCase):
                 content_monitor.main()
 
 
+    def test_parse_anthropic_listing_reads_cards(self):
+        page = (
+            '<ul><li><a href="/research/hero-only"><img alt="Hero"/></a></li></ul>'
+            '<article class="card"><header><button>x</button><time>Nov 25, 2026</time></header>'
+            '<figure><img alt=""/></figure><div><h3 class="t"><a class="l" href="/research/migrating-api-to-rust">'
+            "Migrating our Messages API to Rust &amp; more</a></h3></div></article>"
+            '<article class="card"><header><time>Sep 11, 2025</time></header>'
+            '<h3><a href="https://www.anthropic.com/research/writing-tools-for-agents"> Writing tools </a></h3></article>'
+        )
+        updates = content_monitor.parse_anthropic_listing("Anthropic Engineering", "https://www.anthropic.com/engineering", page)
+        self.assertEqual(2, len(updates))
+        self.assertEqual("https://www.anthropic.com/research/migrating-api-to-rust", updates[0].url)
+        self.assertEqual("Migrating our Messages API to Rust & more", updates[0].title)
+        self.assertEqual("2026-11-25", updates[0].published_at)
+        self.assertEqual("Writing tools", updates[1].title)
+        self.assertTrue(updates[0].unique_id.startswith("anthropic:"))
+
+    def test_date_only_posts_show_date_and_pass_age_filter(self):
+        update = content_monitor.ContentUpdate("anthropic:1", "anthropic", "A", "T", "u", "2026-11-25", "")
+        now = datetime(2026, 11, 27, 12, tzinfo=timezone.utc)
+        self.assertEqual("2026-11-25（网站只给日期）", content_monitor.format_published_time_with_age("2026-11-25", now))
+        kept, stale = content_monitor.split_updates_by_post_age([update], 7, reference_time=now)
+        self.assertEqual([update], kept)
+
+    def test_openai_engineering_rss_parses(self):
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>OpenAI Engineering News</title>'
+            "<link>https://openai.com/news/engineering</link><description>d</description>"
+            "<item><title>Inside the Codex sandbox</title><link>https://openai.com/index/inside-the-codex-sandbox</link>"
+            "<guid>https://openai.com/index/inside-the-codex-sandbox</guid><pubDate>Wed, 18 Nov 2026 08:00:00 GMT</pubDate></item>"
+            "</channel></rss>"
+        )
+        updates = content_monitor.parse_feed_xml("OpenAI Engineering", "rss", "https://openai.com", xml)
+        self.assertEqual(1, len(updates))
+        self.assertEqual("OpenAI Engineering News", updates[0].publisher)
+        self.assertEqual("2026-11-18T08:00:00+00:00", updates[0].published_at)
+
+
 if __name__ == "__main__":
     unittest.main()

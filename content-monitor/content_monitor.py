@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import html
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urljoin
 import xml.etree.ElementTree as ET
 
 import requests
@@ -29,6 +30,14 @@ YOUTUBE_FEED_ESCAPED_REGEX = re.compile(
     r"https:\\/\\/www\.youtube\.com\\/feeds\\/videos\.xml\\?channel_id=[A-Za-z0-9_-]+",
     re.IGNORECASE,
 )
+ANTHROPIC_ARTICLE_REGEX = re.compile(r"<article\b.*?</article>", re.IGNORECASE | re.DOTALL)
+ANTHROPIC_TIME_REGEX = re.compile(r"<time\b[^>]*>(.*?)</time>", re.IGNORECASE | re.DOTALL)
+ANTHROPIC_TITLE_LINK_REGEX = re.compile(
+    r"<a\b[^>]*href=\"([^\"]+)\"[^>]*>(.*?)</a>\s*</h[1-6]>", re.IGNORECASE | re.DOTALL
+)
+HTML_TAG_REGEX = re.compile(r"<[^>]+>")
+DATE_ONLY_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
 YOUTUBE_CHANNEL_ID_REGEXES = [
     re.compile(r'"externalId"\s*:\s*"(UC[A-Za-z0-9_-]+)"'),
     re.compile(r'"browseId"\s*:\s*"(UC[A-Za-z0-9_-]+)"'),
@@ -100,6 +109,9 @@ def parse_datetime_to_utc_iso(value: str) -> str:
 
 
 def format_published_time_with_age(published_at: str, reference_time: datetime | None = None) -> str:
+    if DATE_ONLY_REGEX.match(normalize_text(published_at)):
+        # Sources such as the Anthropic blog only publish a date; an hour count would be invented.
+        return f"{normalize_text(published_at)}（网站只给日期）"
     dt = parse_datetime_any(published_at)
     if dt is None:
         return f"未知 | {published_at}"
@@ -235,6 +247,56 @@ def parse_feed_xml(source_name: str, source_kind: str, default_url: str, xml_tex
                 summary=summary,
             )
         )
+    return updates
+
+
+def parse_listing_date(value: str) -> str:
+    text = normalize_text(value)
+    for fmt in ("%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(text, fmt).date().isoformat()
+        except ValueError:
+            continue
+    return ""
+
+
+def parse_anthropic_listing(source_name: str, page_url: str, html_text: str) -> list[ContentUpdate]:
+    """Parse an anthropic.com listing page (e.g. /engineering): one <article> card per post."""
+    updates: list[ContentUpdate] = []
+    for card in ANTHROPIC_ARTICLE_REGEX.findall(html_text):
+        link_match = ANTHROPIC_TITLE_LINK_REGEX.search(card)
+        if link_match is None:
+            continue
+        url = urljoin(page_url, html.unescape(link_match.group(1)).strip())
+        title = normalize_text(html.unescape(HTML_TAG_REGEX.sub("", link_match.group(2)))) or "Untitled"
+        time_match = ANTHROPIC_TIME_REGEX.search(card)
+        published = parse_listing_date(html.unescape(time_match.group(1))) if time_match else ""
+        if not published:
+            continue
+        updates.append(
+            ContentUpdate(
+                unique_id=f"anthropic:{hashlib.sha1(url.encode('utf-8')).hexdigest()[:20]}",
+                source="anthropic",
+                publisher=source_name,
+                title=title,
+                url=url,
+                published_at=published,
+                summary="",
+            )
+        )
+    return updates
+
+
+def fetch_anthropic_updates(source: dict[str, Any], session: requests.Session) -> list[ContentUpdate]:
+    name = normalize_text(source.get("name")) or "Anthropic"
+    url = normalize_text(source.get("url"))
+    if not url:
+        raise ValueError(f"Anthropic source '{name}' is missing url.")
+    resp = session.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+    resp.raise_for_status()
+    updates = parse_anthropic_listing(name, url, resp.text)
+    if not updates:
+        raise ValueError(f"No posts found on {url}; the page layout may have changed.")
     return updates
 
 
@@ -395,6 +457,18 @@ def collect_updates(config: dict[str, Any], session: requests.Session) -> list[C
             logging.warning("RSS fetch failed for %s: %s", name, exc)
         except ValueError as exc:
             logging.warning("RSS source config error for %s: %s", name, exc)
+
+    for source in sources.get("anthropic", []):
+        sleep_with_jitter(request_delay, request_jitter)
+        name = normalize_text(source.get("name")) or "Anthropic"
+        try:
+            updates = fetch_anthropic_updates(source, session)
+            all_updates.extend(updates)
+            logging.info("Anthropic  %-24s -> %d updates", name, len(updates))
+        except requests.RequestException as exc:
+            logging.warning("Anthropic fetch failed for %s: %s", name, exc)
+        except ValueError as exc:
+            logging.warning("Anthropic source error for %s: %s", name, exc)
 
     for source in sources.get("youtube", []):
         sleep_with_jitter(request_delay, request_jitter)

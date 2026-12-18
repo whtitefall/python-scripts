@@ -1,8 +1,12 @@
 # Content Updates Monitor
 
-独立于职位监控脚本的内容更新监控器，当前支持：
+独立于职位监控脚本的内容更新监控器（GitHub Actions `content-updates.yml`，每小时第 43 分运行）。当前监控：
+- Anthropic 技术博客 <https://www.anthropic.com/engineering>（官方没有 RSS，解析列表页；网站只给日期，邮件里只显示日期）
+- OpenAI 技术博客 RSS <https://openai.com/news/engineering/rss.xml>
 - ByteByteGo 博客 RSS
 - YouTube 频道更新（通过频道页自动解析 feed）
+
+职位监控 `canada-software-jobs.yml` 已于 2026-12-18 停掉定时运行，只能在 Actions 页面手动触发。
 
 ## 1) 安装
 
@@ -25,6 +29,7 @@ $env:SMTP_PASSWORD="你的16位AppPassword"
 编辑 `content-monitor/sources.json`：
 - `poll_interval_minutes`：轮询间隔（分钟）
 - `max_post_age_days_for_email`：仅发送最近 N 天发布内容
+- `sources.anthropic`：anthropic.com 的文章列表页（如 `/engineering`）
 - `sources.rss`：RSS/Atom 源
 - `sources.youtube`：YouTube 源（支持 `feed_url`、`channel_id` 或 `channel_url`）
 
