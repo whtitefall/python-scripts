@@ -33,6 +33,15 @@ $env:SMTP_PASSWORD="你的16位AppPassword"
 - `sources.rss`：RSS/Atom 源
 - `sources.youtube`：YouTube 源（支持 `feed_url`、`channel_id` 或 `channel_url`）
 
+## 3.5) GPT 中文摘要（可选）
+
+`sources.json` 的 `ai_summary` 打开后，每篇新博客（Anthropic 和 RSS 来源）会先抓正文，再调用 OpenAI 的 chat completions 接口，在邮件里附一段 3 到 5 句的中文摘要（「AI 摘要」）。
+
+- 需要 OpenAI API key：在仓库 Settings → Secrets and variables → Actions 里加一个名为 `OPENAI_API_KEY` 的 secret。没有这个 secret 时照常发邮件，只是没有摘要。
+- 模型默认 `gpt-5-mini`，可以改 `ai_summary.model`，或设环境变量 `AI_SUMMARY_MODEL`。接口地址可以用 `AI_SUMMARY_ENDPOINT` 换成任何 OpenAI 兼容的服务。
+- GitHub Models 已于 2026-07-30 退役，不能再用 `GITHUB_TOKEN` 调模型。
+- 摘要失败（抓不到正文、key 错误、超时）只会让那一条没有摘要，不影响邮件。
+
 ## 4) 运行
 
 首次只建立基线（默认不发送历史内容）：

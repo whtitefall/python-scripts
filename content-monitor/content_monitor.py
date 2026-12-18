@@ -11,7 +11,7 @@ import random
 import re
 import smtplib
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -37,6 +37,17 @@ ANTHROPIC_TITLE_LINK_REGEX = re.compile(
 )
 HTML_TAG_REGEX = re.compile(r"<[^>]+>")
 DATE_ONLY_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+SCRIPT_STYLE_REGEX = re.compile(r"<(script|style|noscript|svg)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
+MAIN_CONTENT_REGEX = re.compile(r"<(article|main)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
+
+DEFAULT_SUMMARY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
+DEFAULT_SUMMARY_MODEL = "gpt-5-mini"
+SUMMARY_SYSTEM_PROMPT = (
+    "你是技术博客摘要助手。读者是做全栈和 AI agent 开发的软件工程师。"
+    "用简体中文写 3 到 5 句话的摘要：这篇文章讲了什么问题、核心做法或结论、对工程师有什么可借鉴的地方。"
+    "专有名词和产品名保留英文。只输出摘要正文，不要标题、不要列表符号、不要客套话。"
+    "如果给出的内容不足以判断文章讲什么，就根据标题写一句话，并说明正文没有抓到。"
+)
 
 YOUTUBE_CHANNEL_ID_REGEXES = [
     re.compile(r'"externalId"\s*:\s*"(UC[A-Za-z0-9_-]+)"'),
@@ -54,6 +65,7 @@ class ContentUpdate:
     url: str
     published_at: str
     summary: str
+    ai_summary: str = ""
 
 
 def utc_now_iso() -> str:
@@ -426,6 +438,7 @@ def deserialize_updates(items: list[dict[str, Any]]) -> list[ContentUpdate]:
                     url=str(item.get("url", "")).strip(),
                     published_at=str(item.get("published_at", "")).strip() or utc_now_iso(),
                     summary=str(item.get("summary", "")).strip(),
+                    ai_summary=str(item.get("ai_summary", "")).strip(),
                 )
             )
         except Exception:
@@ -486,6 +499,80 @@ def collect_updates(config: dict[str, Any], session: requests.Session) -> list[C
     return sorted(merged, key=lambda x: (x.publisher.lower(), x.title.lower(), x.unique_id))
 
 
+def html_to_text(html_text: str) -> str:
+    text = SCRIPT_STYLE_REGEX.sub(" ", html_text)
+    main = MAIN_CONTENT_REGEX.search(text)
+    if main:
+        text = main.group(0)
+    text = HTML_TAG_REGEX.sub(" ", text)
+    return normalize_text(html.unescape(text))
+
+
+def fetch_article_text(url: str, session: requests.Session) -> str:
+    try:
+        resp = session.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0"})
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        logging.warning("Article fetch failed for %s: %s", url, exc)
+        return ""
+    return html_to_text(resp.text)
+
+
+def summarize_article(
+    item: ContentUpdate, article_text: str, session: requests.Session, endpoint: str, model: str, token: str, timeout: float
+) -> str:
+    feed_text = html_to_text(item.summary) if item.summary else ""
+    body = article_text or feed_text
+    user_prompt = f"标题：{item.title}\n来源：{item.publisher}\n链接：{item.url}\n\n正文：\n{body or '（没有抓到正文）'}"
+    resp = session.post(
+        endpoint,
+        timeout=timeout,
+        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+        json={
+            "model": model,
+            "messages": [
+                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        },
+    )
+    resp.raise_for_status()
+    content = resp.json()["choices"][0]["message"]["content"]
+    return normalize_text(content)
+
+
+def add_ai_summaries(updates: list[ContentUpdate], config: dict[str, Any], session: requests.Session) -> list[ContentUpdate]:
+    """Attach a short Chinese GPT summary to blog posts. Never blocks the email: failures leave ai_summary empty."""
+    cfg = config.get("ai_summary")
+    if not isinstance(cfg, dict) or not cfg.get("enabled", False):
+        return updates
+    token_env = normalize_text(cfg.get("token_env")) or "OPENAI_API_KEY"
+    token = os.getenv(token_env, "").strip()
+    if not token:
+        logging.info("AI summary skipped: %s is not set.", token_env)
+        return updates
+    endpoint = os.getenv("AI_SUMMARY_ENDPOINT", "").strip() or normalize_text(cfg.get("endpoint")) or DEFAULT_SUMMARY_ENDPOINT
+    model = os.getenv("AI_SUMMARY_MODEL", "").strip() or normalize_text(cfg.get("model")) or DEFAULT_SUMMARY_MODEL
+    sources = set(cfg.get("sources") or ["anthropic", "rss"])
+    max_chars = int(cfg.get("max_article_chars", 12000))
+    timeout = float(cfg.get("timeout_seconds", 90))
+
+    output: list[ContentUpdate] = []
+    for item in updates:
+        if item.ai_summary or item.source not in sources:
+            output.append(item)
+            continue
+        try:
+            article_text = fetch_article_text(item.url, session)[:max_chars]
+            summary = summarize_article(item, article_text, session, endpoint, model, token, timeout)
+            logging.info("AI summary ok (%s, %d chars of article): %s", model, len(article_text), item.title)
+            output.append(replace(item, ai_summary=summary))
+        except Exception as exc:  # noqa: BLE001 - a summary must never stop the alert email
+            logging.warning("AI summary failed for %s: %s", item.url, exc)
+            output.append(item)
+    return output
+
+
 def format_updates_for_email(updates: list[ContentUpdate]) -> str:
     now = datetime.now(timezone.utc)
 
@@ -502,8 +589,10 @@ def format_updates_for_email(updates: list[ContentUpdate]) -> str:
         lines.append(f"   来源: {item.source}")
         lines.append(f"   发布时间: {format_published_time_with_age(item.published_at, reference_time=now)}")
         lines.append(f"   链接: {item.url}")
-        if item.summary:
-            summary = normalize_text(item.summary)
+        if item.ai_summary:
+            lines.append(f"   AI 摘要: {item.ai_summary}")
+        elif item.summary:
+            summary = html_to_text(item.summary)
             if len(summary) > 220:
                 summary = summary[:217] + "..."
             lines.append(f"   摘要: {summary}")
@@ -563,6 +652,7 @@ def run_once(args: argparse.Namespace, config: dict[str, Any], state_path: Path,
         logging.info("Skipped %d stale updates older than max_post_age_days_for_email.", len(stale))
 
     if to_notify_recent:
+        to_notify_recent = add_ai_summaries(to_notify_recent, config, session)
         subject = f"发现新的内容更新：{len(to_notify_recent)} 条"
         body = format_updates_for_email(to_notify_recent)
         smtp_host = str(config.get("smtp_host", "smtp.gmail.com")).strip()

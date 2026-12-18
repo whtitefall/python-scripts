@@ -105,5 +105,61 @@ class ContentMonitorTests(unittest.TestCase):
         self.assertEqual("2026-11-18T08:00:00+00:00", updates[0].published_at)
 
 
+    def test_ai_summary_added_and_shown_in_email(self):
+        item = content_monitor.ContentUpdate("rss:1", "rss", "OpenAI Engineering News", "Inside the Codex sandbox",
+                                             "https://openai.com/index/x", "2026-11-18T08:00:00+00:00", "<p>feed text</p>")
+        video = content_monitor.ContentUpdate("youtube:1", "youtube", "C", "V", "https://y", "2026-11-18T08:00:00+00:00", "")
+
+        class FakeResp:
+            def __init__(self, text="", payload=None):
+                self.text, self._payload = text, payload
+            def raise_for_status(self):
+                pass
+            def json(self):
+                return self._payload
+
+        class FakeSession:
+            def __init__(self):
+                self.posts = []
+            def get(self, url, **kw):
+                return FakeResp("<html><script>x()</script><article><h1>Codex</h1><p>Body &amp; details</p></article></html>")
+            def post(self, url, **kw):
+                self.posts.append((url, kw))
+                return FakeResp(payload={"choices": [{"message": {"content": " 这篇文章介绍了 Codex 沙箱。\n"}}]})
+
+        session = FakeSession()
+        config = {"ai_summary": {"enabled": True, "model": "gpt-5-mini"}}
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "k"}):
+            out = content_monitor.add_ai_summaries([item, video], config, session)
+        self.assertEqual("这篇文章介绍了 Codex 沙箱。", out[0].ai_summary)
+        self.assertEqual("", out[1].ai_summary)
+        self.assertEqual(1, len(session.posts))
+        url, kw = session.posts[0]
+        self.assertEqual(content_monitor.DEFAULT_SUMMARY_ENDPOINT, url)
+        self.assertEqual("Bearer k", kw["headers"]["Authorization"])
+        self.assertIn("Codex Body & details", kw["json"]["messages"][1]["content"])
+        self.assertNotIn("x()", kw["json"]["messages"][1]["content"])
+        body = content_monitor.format_updates_for_email(out)
+        self.assertIn("AI 摘要: 这篇文章介绍了 Codex 沙箱。", body)
+
+    def test_ai_summary_skipped_without_key_or_on_error(self):
+        item = content_monitor.ContentUpdate("rss:1", "rss", "P", "T", "https://u", "2026-11-18T08:00:00+00:00", "")
+        config = {"ai_summary": {"enabled": True}}
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual([item], content_monitor.add_ai_summaries([item], config, object()))
+
+        class Boom:
+            def get(self, url, **kw):
+                raise content_monitor.requests.ConnectionError("down")
+            def post(self, url, **kw):
+                raise content_monitor.requests.HTTPError("401")
+        with patch.dict("os.environ", {"OPENAI_API_KEY": "k"}):
+            self.assertEqual([item], content_monitor.add_ai_summaries([item], config, Boom()))
+
+    def test_pending_items_keep_ai_summary(self):
+        item = content_monitor.ContentUpdate("rss:1", "rss", "P", "T", "u", "2026-11-18", "", ai_summary="摘要")
+        restored = content_monitor.deserialize_updates([content_monitor.asdict(item)])
+        self.assertEqual("摘要", restored[0].ai_summary)
+
 if __name__ == "__main__":
     unittest.main()
