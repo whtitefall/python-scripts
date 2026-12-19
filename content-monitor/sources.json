@@ -8,15 +8,14 @@
   "smtp_port": 465,
   "ai_summary": {
     "enabled": true,
-    "token_env": "OPENAI_API_KEY",
-    "endpoint": "https://api.openai.com/v1/chat/completions",
-    "model": "gpt-5-mini",
+    "model": "claude-opus-5-5",
+    "effort": "low",
     "sources": [
       "anthropic",
       "rss"
     ],
-    "max_article_chars": 12000,
-    "timeout_seconds": 90
+    "max_article_chars": 30000,
+    "timeout_seconds": 180
   },
   "sources": {
     "anthropic": [

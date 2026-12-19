@@ -32,9 +32,9 @@ jobs:
     env:
       SMTP_USER: ${{ secrets.SMTP_USER }}
       SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
-      # Optional: GPT summaries for new blog posts (content-monitor/sources.json -> ai_summary).
+      # Optional: Claude summaries for new blog posts (content-monitor/sources.json -> ai_summary).
       # Without this secret the email is sent as before, just without summaries.
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       STATE_FILE: content-monitor/.content_monitor_state.json
     steps:
       - name: Checkout

@@ -22,6 +22,11 @@ import xml.etree.ElementTree as ET
 
 import requests
 
+try:
+    import anthropic
+except ImportError:  # summaries are optional
+    anthropic = None
+
 YOUTUBE_FEED_REGEX = re.compile(
     r"https://www\.youtube\.com/feeds/videos\.xml\?channel_id=[A-Za-z0-9_-]+",
     re.IGNORECASE,
@@ -40,8 +45,7 @@ DATE_ONLY_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 SCRIPT_STYLE_REGEX = re.compile(r"<(script|style|noscript|svg)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
 MAIN_CONTENT_REGEX = re.compile(r"<(article|main)\b.*?</\1>", re.IGNORECASE | re.DOTALL)
 
-DEFAULT_SUMMARY_ENDPOINT = "https://api.openai.com/v1/chat/completions"
-DEFAULT_SUMMARY_MODEL = "gpt-5-mini"
+DEFAULT_SUMMARY_MODEL = "claude-opus-5-5"
 SUMMARY_SYSTEM_PROMPT = (
     "你是技术博客摘要助手。读者是做全栈和 AI agent 开发的软件工程师。"
     "用简体中文写 3 到 5 句话的摘要：这篇文章讲了什么问题、核心做法或结论、对工程师有什么可借鉴的地方。"
@@ -518,44 +522,42 @@ def fetch_article_text(url: str, session: requests.Session) -> str:
     return html_to_text(resp.text)
 
 
-def summarize_article(
-    item: ContentUpdate, article_text: str, session: requests.Session, endpoint: str, model: str, token: str, timeout: float
-) -> str:
+def summarize_article(client: "anthropic.Anthropic", item: ContentUpdate, article_text: str, model: str, effort: str) -> str:
     feed_text = html_to_text(item.summary) if item.summary else ""
     body = article_text or feed_text
     user_prompt = f"标题：{item.title}\n来源：{item.publisher}\n链接：{item.url}\n\n正文：\n{body or '（没有抓到正文）'}"
-    resp = session.post(
-        endpoint,
-        timeout=timeout,
-        headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
-        json={
-            "model": model,
-            "messages": [
-                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
-                {"role": "user", "content": user_prompt},
-            ],
-        },
+    response = client.beta.messages.create(
+        model=model,
+        max_tokens=16000,
+        system=SUMMARY_SYSTEM_PROMPT,
+        output_config={"effort": effort},
+        # If Claude declines (safety classifier), the API retries on a fallback model in the same call.
+        betas=["server-side-fallback-2026-07-01"],
+        fallbacks="default",
+        messages=[{"role": "user", "content": user_prompt}],
     )
-    resp.raise_for_status()
-    content = resp.json()["choices"][0]["message"]["content"]
-    return normalize_text(content)
+    if response.stop_reason == "refusal":
+        raise RuntimeError("Claude declined to summarize this article.")
+    text = "".join(block.text for block in response.content if block.type == "text")
+    return normalize_text(text)
 
 
 def add_ai_summaries(updates: list[ContentUpdate], config: dict[str, Any], session: requests.Session) -> list[ContentUpdate]:
-    """Attach a short Chinese GPT summary to blog posts. Never blocks the email: failures leave ai_summary empty."""
+    """Attach a short Chinese Claude summary to blog posts. Never blocks the email: failures leave ai_summary empty."""
     cfg = config.get("ai_summary")
     if not isinstance(cfg, dict) or not cfg.get("enabled", False):
         return updates
-    token_env = normalize_text(cfg.get("token_env")) or "OPENAI_API_KEY"
-    token = os.getenv(token_env, "").strip()
-    if not token:
-        logging.info("AI summary skipped: %s is not set.", token_env)
+    if not os.getenv("ANTHROPIC_API_KEY", "").strip():
+        logging.info("AI summary skipped: ANTHROPIC_API_KEY is not set.")
         return updates
-    endpoint = os.getenv("AI_SUMMARY_ENDPOINT", "").strip() or normalize_text(cfg.get("endpoint")) or DEFAULT_SUMMARY_ENDPOINT
+    if anthropic is None:
+        logging.warning("AI summary skipped: the anthropic package is not installed.")
+        return updates
     model = os.getenv("AI_SUMMARY_MODEL", "").strip() or normalize_text(cfg.get("model")) or DEFAULT_SUMMARY_MODEL
+    effort = normalize_text(cfg.get("effort")) or "low"
     sources = set(cfg.get("sources") or ["anthropic", "rss"])
-    max_chars = int(cfg.get("max_article_chars", 12000))
-    timeout = float(cfg.get("timeout_seconds", 90))
+    max_chars = int(cfg.get("max_article_chars", 30000))
+    client = anthropic.Anthropic(timeout=float(cfg.get("timeout_seconds", 180)))
 
     output: list[ContentUpdate] = []
     for item in updates:
@@ -563,8 +565,11 @@ def add_ai_summaries(updates: list[ContentUpdate], config: dict[str, Any], sessi
             output.append(item)
             continue
         try:
-            article_text = fetch_article_text(item.url, session)[:max_chars]
-            summary = summarize_article(item, article_text, session, endpoint, model, token, timeout)
+            article_text = fetch_article_text(item.url, session)
+            if len(article_text) > max_chars:
+                logging.info("Article is %d chars; sending the first %d to Claude.", len(article_text), max_chars)
+                article_text = article_text[:max_chars]
+            summary = summarize_article(client, item, article_text, model, effort)
             logging.info("AI summary ok (%s, %d chars of article): %s", model, len(article_text), item.title)
             output.append(replace(item, ai_summary=summary))
         except Exception as exc:  # noqa: BLE001 - a summary must never stop the alert email

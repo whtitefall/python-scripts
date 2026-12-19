@@ -4,6 +4,7 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import content_monitor
@@ -111,38 +112,45 @@ class ContentMonitorTests(unittest.TestCase):
         video = content_monitor.ContentUpdate("youtube:1", "youtube", "C", "V", "https://y", "2026-11-18T08:00:00+00:00", "")
 
         class FakeResp:
-            def __init__(self, text="", payload=None):
-                self.text, self._payload = text, payload
+            text = "<html><script>x()</script><article><h1>Codex</h1><p>Body &amp; details</p></article></html>"
             def raise_for_status(self):
                 pass
-            def json(self):
-                return self._payload
 
         class FakeSession:
-            def __init__(self):
-                self.posts = []
             def get(self, url, **kw):
-                return FakeResp("<html><script>x()</script><article><h1>Codex</h1><p>Body &amp; details</p></article></html>")
-            def post(self, url, **kw):
-                self.posts.append((url, kw))
-                return FakeResp(payload={"choices": [{"message": {"content": " 这篇文章介绍了 Codex 沙箱。\n"}}]})
+                return FakeResp()
 
-        session = FakeSession()
-        config = {"ai_summary": {"enabled": True, "model": "gpt-5-mini"}}
-        with patch.dict("os.environ", {"OPENAI_API_KEY": "k"}):
-            out = content_monitor.add_ai_summaries([item, video], config, session)
+        calls = []
+
+        class FakeMessages:
+            def create(self, **kw):
+                calls.append(kw)
+                return SimpleNamespace(
+                    stop_reason="end_turn",
+                    content=[SimpleNamespace(type="thinking", thinking=""),
+                             SimpleNamespace(type="text", text=" 这篇文章介绍了 Codex 沙箱。\n")],
+                )
+
+        fake_client = SimpleNamespace(beta=SimpleNamespace(messages=FakeMessages()))
+        config = {"ai_summary": {"enabled": True}}
+        with (
+            patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}),
+            patch.object(content_monitor.anthropic, "Anthropic", return_value=fake_client),
+        ):
+            out = content_monitor.add_ai_summaries([item, video], config, FakeSession())
         self.assertEqual("这篇文章介绍了 Codex 沙箱。", out[0].ai_summary)
         self.assertEqual("", out[1].ai_summary)
-        self.assertEqual(1, len(session.posts))
-        url, kw = session.posts[0]
-        self.assertEqual(content_monitor.DEFAULT_SUMMARY_ENDPOINT, url)
-        self.assertEqual("Bearer k", kw["headers"]["Authorization"])
-        self.assertIn("Codex Body & details", kw["json"]["messages"][1]["content"])
-        self.assertNotIn("x()", kw["json"]["messages"][1]["content"])
+        self.assertEqual(1, len(calls))
+        kw = calls[0]
+        self.assertEqual("claude-opus-5-5", kw["model"])
+        self.assertEqual({"effort": "low"}, kw["output_config"])
+        self.assertEqual("default", kw["fallbacks"])
+        self.assertIn("Codex Body & details", kw["messages"][0]["content"])
+        self.assertNotIn("x()", kw["messages"][0]["content"])
         body = content_monitor.format_updates_for_email(out)
         self.assertIn("AI 摘要: 这篇文章介绍了 Codex 沙箱。", body)
 
-    def test_ai_summary_skipped_without_key_or_on_error(self):
+    def test_ai_summary_skipped_without_key_or_on_refusal(self):
         item = content_monitor.ContentUpdate("rss:1", "rss", "P", "T", "https://u", "2026-11-18T08:00:00+00:00", "")
         config = {"ai_summary": {"enabled": True}}
         with patch.dict("os.environ", {}, clear=True):
@@ -151,9 +159,13 @@ class ContentMonitorTests(unittest.TestCase):
         class Boom:
             def get(self, url, **kw):
                 raise content_monitor.requests.ConnectionError("down")
-            def post(self, url, **kw):
-                raise content_monitor.requests.HTTPError("401")
-        with patch.dict("os.environ", {"OPENAI_API_KEY": "k"}):
+
+        refusing = SimpleNamespace(beta=SimpleNamespace(messages=SimpleNamespace(
+            create=lambda **kw: SimpleNamespace(stop_reason="refusal", content=[]))))
+        with (
+            patch.dict("os.environ", {"ANTHROPIC_API_KEY": "k"}),
+            patch.object(content_monitor.anthropic, "Anthropic", return_value=refusing),
+        ):
             self.assertEqual([item], content_monitor.add_ai_summaries([item], config, Boom()))
 
     def test_pending_items_keep_ai_summary(self):
